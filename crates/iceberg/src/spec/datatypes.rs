@@ -225,6 +225,33 @@ impl Type {
             ],
         }
     }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) fn map_child_fields(
+        &self,
+        mut f: impl FnMut(FieldSlot, &NestedFieldRef) -> NestedFieldRef,
+    ) -> Type {
+        match self {
+            Type::Primitive(_) | Type::Variant(_) => self.clone(),
+            Type::Struct(s) => Type::Struct(StructType::new(
+                s.fields()
+                    .iter()
+                    .map(|field| f(FieldSlot::StructField, field))
+                    .collect(),
+            )),
+            Type::List(l) => Type::List(ListType {
+                element_field: f(FieldSlot::ListElement, &l.element_field),
+            }),
+            Type::Map(m) => {
+                let key_field = f(FieldSlot::MapKey, &m.key_field);
+                let value_field = f(FieldSlot::MapValue, &m.value_field);
+                Type::Map(MapType {
+                    key_field,
+                    value_field,
+                })
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, strum::EnumIter)]
@@ -233,6 +260,17 @@ pub(crate) enum FieldSlot {
     ListElement,
     MapKey,
     MapValue,
+}
+
+impl FieldSlot {
+    pub(crate) fn fixed_name(self) -> Option<&'static str> {
+        match self {
+            FieldSlot::StructField => None,
+            FieldSlot::ListElement => Some(LIST_FIELD_NAME),
+            FieldSlot::MapKey => Some(MAP_KEY_FIELD_NAME),
+            FieldSlot::MapValue => Some(MAP_VALUE_FIELD_NAME),
+        }
+    }
 }
 
 impl From<PrimitiveType> for Type {

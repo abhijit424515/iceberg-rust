@@ -3670,4 +3670,32 @@ mod tests {
 
         pretty_assertions::assert_eq!(strip_metadata_from_schema(&input).unwrap(), expected);
     }
+
+    #[test]
+    fn test_arrow_round_trip_every_slot() {
+        use crate::spec::slot_fixtures::{schema_with_leaf, slot_paths};
+        use crate::spec::{NestedField, PrimitiveType, StructType, Type};
+
+        let leaves = [
+            Type::Primitive(PrimitiveType::Int),
+            Type::Struct(StructType::new(vec![
+                NestedField::optional(1, "g", Type::Primitive(PrimitiveType::Int)).into(),
+            ])),
+        ];
+
+        let mut mismatches = Vec::new();
+        for slots in slot_paths(3) {
+            for leaf in &leaves {
+                let fixture = schema_with_leaf(&slots, leaf.clone(), false);
+                let case = format!("{slots:?} leaf={leaf}");
+                match schema_to_arrow_schema(&fixture.schema)
+                    .and_then(|arrow| arrow_schema_to_schema(&arrow))
+                {
+                    Ok(back) if back.as_struct() == fixture.schema.as_struct() => {}
+                    other => mismatches.push(format!("{case}: round trip gave {other:?}")),
+                }
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
 }
