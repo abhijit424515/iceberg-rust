@@ -22,8 +22,8 @@ use async_trait::async_trait;
 use typed_builder::TypedBuilder;
 
 use crate::spec::{
-    Literal, MappedField, NameMapping, NestedField, NestedFieldRef, SCHEMA_NAME_DELIMITER, Schema,
-    StructType, TableProperties, Type,
+    FieldSlot, Literal, MappedField, NameMapping, NestedField, NestedFieldRef,
+    SCHEMA_NAME_DELIMITER, Schema, StructType, TableProperties, Type,
 };
 use crate::table::Table;
 use crate::transaction::action::{ActionCommit, StatelessAction};
@@ -226,6 +226,38 @@ fn resolve_parent_target<'a>(
         })
 }
 
+fn field_positions(schema: &Schema) -> HashMap<i32, (FieldSlot, bool)> {
+    fn visit(r#type: &Type, in_map_key: bool, positions: &mut HashMap<i32, (FieldSlot, bool)>) {
+        for (slot, child) in r#type.child_fields() {
+            let child_in_map_key = in_map_key || slot == FieldSlot::MapKey;
+            positions.insert(child.id, (slot, child_in_map_key));
+            visit(&child.field_type, child_in_map_key, positions);
+        }
+    }
+
+    let mut positions = HashMap::new();
+    visit(
+        &Type::Struct(schema.as_struct().clone()),
+        false,
+        &mut positions,
+    );
+    positions
+}
+
+fn check_deletable(name: &str, slot: FieldSlot, in_map_key: bool) -> Result<()> {
+    let reason = match slot {
+        FieldSlot::StructField if in_map_key => "Cannot alter map keys",
+        FieldSlot::StructField => return Ok(()),
+        FieldSlot::ListElement => "Cannot delete element type from list",
+        FieldSlot::MapKey => "Cannot delete map keys",
+        FieldSlot::MapValue => "Cannot delete value type from map",
+    };
+    Err(Error::new(
+        ErrorKind::PreconditionFailed,
+        format!("{reason}: {name}"),
+    ))
+}
+
 /// Insert the ID of `field` and of every field nested under it into `ids`.
 fn collect_subtree_ids(field: &NestedField, ids: &mut HashSet<i32>) {
     ids.insert(field.id);
@@ -371,6 +403,7 @@ impl StatelessAction for UpdateSchemaAction {
         let mut last_column_id = table.metadata().last_column_id();
 
         // --- 1. Validate deletes ---
+        let positions = field_positions(base_schema);
         let delete_ids = self
             .deletes
             .iter()
@@ -394,6 +427,12 @@ impl StatelessAction for UpdateSchemaAction {
                             )),
                             None => Ok(field.id),
                         }
+                    })
+                    .and_then(|id| match positions.get(&id) {
+                        Some((slot, in_map_key)) => {
+                            check_deletable(name, *slot, *in_map_key).map(|_| id)
+                        }
+                        None => Ok(id),
                     })
             })
             .collect::<Result<HashSet<i32>>>()?;
@@ -455,6 +494,16 @@ impl StatelessAction for UpdateSchemaAction {
                     // Nested: resolve parent, check name conflict within parent struct.
                     let (resolved_parent_id, parent_struct) =
                         resolve_parent_target(base_schema, parent_path)?;
+
+                    if positions
+                        .get(&resolved_parent_id)
+                        .is_some_and(|(_, in_map_key)| *in_map_key)
+                    {
+                        return Err(Error::new(
+                            ErrorKind::PreconditionFailed,
+                            format!("Cannot add fields to map keys: {parent_path}"),
+                        ));
+                    }
 
                     // Rejecting here also covers a deleted map or list whose value or
                     // element struct is the target; otherwise the addition would be dropped
@@ -1686,17 +1735,6 @@ mod tests {
             }
         }
 
-        fn known_gap(slots: &[FieldSlot]) -> Option<&'static str> {
-            let leaf_slot = *slots.last().unwrap();
-            if !delete_allowed(leaf_slot) {
-                Some("deleting a list element, map key or map value succeeds and changes nothing")
-            } else if slots[1..].contains(&FieldSlot::MapKey) {
-                Some("deleting a struct field inside a map key succeeds and alters the key")
-            } else {
-                None
-            }
-        }
-
         let mut mismatches = Vec::new();
         for slots in slot_paths(3) {
             let fixture = schema_with_leaf(&slots, Type::Primitive(PrimitiveType::Int), false);
@@ -1709,16 +1747,12 @@ mod tests {
                 .await
                 .map(|schema| schema.field_by_id(leaf.id).is_none());
             let expected_ok = delete_allowed(leaf.slot) && !slots[1..].contains(&FieldSlot::MapKey);
-            match (known_gap(&slots), outcome) {
-                (None, Ok(true)) if expected_ok => {}
-                (None, Err(_)) if !expected_ok => {}
-                (None, other) => mismatches.push(format!(
+            match outcome {
+                Ok(true) if expected_ok => {}
+                Err(_) if !expected_ok => {}
+                other => mismatches.push(format!(
                     "{slots:?} delete {}: expected deleted={expected_ok}, got {other:?}",
                     leaf.name
-                )),
-                (Some(_), Ok(_)) => {}
-                (Some(gap), Err(_)) => mismatches.push(format!(
-                    "{slots:?}: known gap \"{gap}\" no longer reproduces, remove it from known_gap"
                 )),
             }
         }
@@ -1729,12 +1763,6 @@ mod tests {
     async fn test_add_column_under_every_slot() {
         use crate::spec::FieldSlot;
         use crate::spec::slot_fixtures::{schema_with_leaf, slot_paths};
-
-        fn known_gap(slots: &[FieldSlot]) -> Option<&'static str> {
-            slots[1..].contains(&FieldSlot::MapKey).then_some(
-                "adding a column to a struct inside a map key succeeds and alters the key",
-            )
-        }
 
         let leaf = Type::Struct(StructType::new(vec![
             NestedField::optional(99, "g", Type::Primitive(PrimitiveType::Int)).into(),
@@ -1756,15 +1784,11 @@ mod tests {
                 .await
                 .map(|schema| schema.field_by_name(&format!("{parent}.added")).is_some());
             let expected_ok = !slots[1..].contains(&FieldSlot::MapKey);
-            match (known_gap(&slots), outcome) {
-                (None, Ok(true)) if expected_ok => {}
-                (None, Err(_)) if !expected_ok => {}
-                (None, other) => mismatches.push(format!(
+            match outcome {
+                Ok(true) if expected_ok => {}
+                Err(_) if !expected_ok => {}
+                other => mismatches.push(format!(
                     "{slots:?} add under {parent}: expected added={expected_ok}, got {other:?}"
-                )),
-                (Some(_), Ok(_)) => {}
-                (Some(gap), Err(_)) => mismatches.push(format!(
-                    "{slots:?}: known gap \"{gap}\" no longer reproduces, remove it from known_gap"
                 )),
             }
         }

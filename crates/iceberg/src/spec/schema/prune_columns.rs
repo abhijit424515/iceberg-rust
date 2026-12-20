@@ -204,8 +204,7 @@ impl SchemaVisitor for PruneColumn {
             if self.select_full_types {
                 Ok(Some(Type::Map(map.clone())))
             } else if map.value_field.field_type.is_struct() {
-                let projected_struct =
-                    PruneColumn::project_selected_struct(Some(value.unwrap())).unwrap();
+                let projected_struct = PruneColumn::project_selected_struct(value)?;
                 Ok(Some(Type::Map(PruneColumn::project_map(
                     map,
                     Type::Struct(projected_struct),
@@ -786,11 +785,6 @@ mod tests {
         use crate::spec::datatypes::FieldSlot;
         use crate::spec::schema::slot_fixtures::{all_field_ids, schema_with_leaf, slot_paths};
 
-        fn known_gap(slots: &[FieldSlot], leaf_is_struct: bool) -> Option<&'static str> {
-            (leaf_is_struct && slots.last() == Some(&FieldSlot::MapValue))
-                .then_some("selecting a struct map value with none of its fields panics")
-        }
-
         let leaves = [
             (false, Primitive(PrimitiveType::Int)),
             (
@@ -819,15 +813,11 @@ mod tests {
                     Err(_) => Err("panicked".to_string()),
                 };
                 let case = format!("{slots:?} leaf_is_struct={leaf_is_struct}");
-                match (known_gap(&slots, *leaf_is_struct), kept) {
-                    (None, Ok(kept)) if kept != inside_map_key => {}
-                    (None, other) => mismatches.push(format!(
+                match kept {
+                    Ok(kept) if kept != inside_map_key => {}
+                    other => mismatches.push(format!(
                         "{case}: expected kept={}, got {other:?}",
                         !inside_map_key
-                    )),
-                    (Some(_), Err(_)) => {}
-                    (Some(gap), Ok(_)) => mismatches.push(format!(
-                        "{case}: known gap \"{gap}\" no longer fails, remove it from known_gap"
                     )),
                 }
             }
