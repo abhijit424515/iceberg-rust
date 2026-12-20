@@ -1404,4 +1404,77 @@ mod tests {
         });
         assert_eq!(output, expected);
     }
+
+    #[test]
+    fn test_avro_round_trip_every_slot() {
+        use crate::spec::FieldSlot;
+        use crate::spec::slot_fixtures::{schema_with_leaf, slot_paths};
+
+        fn record_names(json: &Value, names: &mut Vec<String>) {
+            match json {
+                Value::Object(object) => {
+                    if object.get("type") == Some(&serde_json::json!("record"))
+                        && let Some(Value::String(name)) = object.get("name")
+                    {
+                        names.push(name.clone());
+                    }
+                    object.values().for_each(|value| record_names(value, names));
+                }
+                Value::Array(values) => values.iter().for_each(|value| record_names(value, names)),
+                _ => {}
+            }
+        }
+
+        let leaves = [
+            Type::Primitive(PrimitiveType::Int),
+            Type::Struct(StructType::new(vec![
+                NestedField::optional(1, "g", Type::Primitive(PrimitiveType::Int)).into(),
+            ])),
+        ];
+
+        fn known_gap(slots: &[FieldSlot], leaf: &Type) -> Option<&'static str> {
+            let struct_in_map = slots.iter().enumerate().any(|(depth, slot)| {
+                let is_struct = match slots.get(depth + 1) {
+                    Some(child_slot) => *child_slot == FieldSlot::StructField,
+                    None => leaf.is_struct(),
+                };
+                is_struct && matches!(slot, FieldSlot::MapKey | FieldSlot::MapValue)
+            });
+            struct_in_map
+                .then_some("a struct map key or value becomes an Avro record named \"null\"")
+        }
+
+        let mut mismatches = Vec::new();
+        for slots in slot_paths(3) {
+            for leaf in &leaves {
+                let fixture = schema_with_leaf(&slots, leaf.clone(), false);
+                let case = format!("{slots:?} leaf={leaf}");
+                let gap = known_gap(&slots, leaf);
+                let avro = match schema_to_avro_schema("test", &fixture.schema) {
+                    Ok(avro) => avro,
+                    Err(error) => {
+                        mismatches.push(format!("{case}: to avro failed: {error}"));
+                        continue;
+                    }
+                };
+                let mut names = Vec::new();
+                record_names(&serde_json::to_value(&avro).unwrap(), &mut names);
+                let unique: HashSet<_> = names.iter().collect();
+                let names_ok =
+                    unique.len() == names.len() && names.iter().all(|name| name != "null");
+                match (gap, names_ok) {
+                    (None, true) | (Some(_), false) => {}
+                    (None, false) => mismatches.push(format!("{case}: record names {names:?}")),
+                    (Some(gap), true) => mismatches.push(format!(
+                        "{case}: known gap \"{gap}\" no longer reproduces, remove it from known_gap"
+                    )),
+                }
+                match avro_schema_to_schema(&avro) {
+                    Ok(back) if back.as_struct() == fixture.schema.as_struct() => {}
+                    other => mismatches.push(format!("{case}: round trip gave {other:?}")),
+                }
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
 }

@@ -778,4 +778,60 @@ mod tests {
         let result = prune_columns(&schema, HashSet::from([1]), false).unwrap();
         assert_eq!(result, only_foo);
     }
+
+    #[test]
+    fn test_prune_columns_every_slot() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        use crate::spec::datatypes::FieldSlot;
+        use crate::spec::schema::slot_fixtures::{all_field_ids, schema_with_leaf, slot_paths};
+
+        fn known_gap(slots: &[FieldSlot], leaf_is_struct: bool) -> Option<&'static str> {
+            (leaf_is_struct && slots.last() == Some(&FieldSlot::MapValue))
+                .then_some("selecting a struct map value with none of its fields panics")
+        }
+
+        let leaves = [
+            (false, Primitive(PrimitiveType::Int)),
+            (
+                true,
+                Type::Struct(StructType::new(vec![
+                    NestedField::optional(1, "g", Primitive(PrimitiveType::Int)).into(),
+                ])),
+            ),
+        ];
+
+        let mut mismatches = Vec::new();
+        for slots in slot_paths(3) {
+            let inside_map_key = slots[..slots.len() - 1]
+                .iter()
+                .skip(1)
+                .any(|slot| *slot == FieldSlot::MapKey);
+            for (leaf_is_struct, leaf) in &leaves {
+                let fixture = schema_with_leaf(&slots, leaf.clone(), false);
+                let leaf_id = fixture.leaf().id;
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    prune_columns(&fixture.schema, [leaf_id], false)
+                }));
+                let kept = match outcome {
+                    Ok(Ok(pruned)) => Ok(all_field_ids(&pruned).contains(&leaf_id)),
+                    Ok(Err(error)) => Err(error.to_string()),
+                    Err(_) => Err("panicked".to_string()),
+                };
+                let case = format!("{slots:?} leaf_is_struct={leaf_is_struct}");
+                match (known_gap(&slots, *leaf_is_struct), kept) {
+                    (None, Ok(kept)) if kept != inside_map_key => {}
+                    (None, other) => mismatches.push(format!(
+                        "{case}: expected kept={}, got {other:?}",
+                        !inside_map_key
+                    )),
+                    (Some(_), Err(_)) => {}
+                    (Some(gap), Ok(_)) => mismatches.push(format!(
+                        "{case}: known gap \"{gap}\" no longer fails, remove it from known_gap"
+                    )),
+                }
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
 }

@@ -362,4 +362,37 @@ mod tests {
         assert_eq!(name_to_id["v"], 2);
         assert_eq!(name_to_id["nested.inner_v"], 4);
     }
+
+    #[test]
+    fn test_index_every_slot() {
+        use crate::spec::schema::slot_fixtures::{schema_with_leaf, slot_paths};
+
+        let mut mismatches = Vec::new();
+        for slots in slot_paths(3) {
+            let fixture = schema_with_leaf(&slots, Type::Primitive(PrimitiveType::Int), false);
+            let schema = &fixture.schema;
+            let parents = index_parents(schema.as_struct()).unwrap();
+            let mut parent_id = None;
+            for field in &fixture.path {
+                if schema.field_by_id(field.id).map(|f| f.id) != Some(field.id) {
+                    mismatches.push(format!("{slots:?}: field_by_id({}) misses", field.id));
+                }
+                if schema.field_by_name(&field.name).map(|f| f.id) != Some(field.id) {
+                    mismatches.push(format!("{slots:?}: field_by_name({}) misses", field.name));
+                }
+                if schema.name_by_field_id(field.id) != Some(field.name.as_str()) {
+                    mismatches.push(format!("{slots:?}: name_by_field_id({}) misses", field.id));
+                }
+                if parents.get(&field.id).copied() != parent_id {
+                    mismatches.push(format!(
+                        "{slots:?}: parent of {} is {:?}, expected {parent_id:?}",
+                        field.name,
+                        parents.get(&field.id)
+                    ));
+                }
+                parent_id = Some(field.id);
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
 }

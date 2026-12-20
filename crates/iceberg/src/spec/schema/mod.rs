@@ -29,6 +29,8 @@ mod assign_fresh_ids;
 mod id_reassigner;
 mod index;
 mod prune_columns;
+#[cfg(test)]
+pub(crate) mod slot_fixtures;
 use bimap::BiHashMap;
 use itertools::{Itertools, zip_eq};
 use serde::{Deserialize, Serialize};
@@ -1904,5 +1906,31 @@ table {
                 "non-null unknown default in {name} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn test_check_format_compatibility_every_slot() {
+        use crate::spec::FormatVersion;
+        use crate::spec::schema::slot_fixtures::{schema_with_leaf, slot_paths};
+
+        let mut mismatches = Vec::new();
+        for slots in slot_paths(3) {
+            for leaf in [
+                Primitive(PrimitiveType::TimestampNs),
+                Variant(crate::spec::VariantType),
+            ] {
+                let fixture = schema_with_leaf(&slots, leaf.clone(), false);
+                let v2 = fixture.schema.check_format_compatibility(FormatVersion::V2);
+                let v3 = fixture.schema.check_format_compatibility(FormatVersion::V3);
+                if v2.is_ok() || v3.is_err() {
+                    mismatches.push(format!(
+                        "{slots:?} leaf={leaf}: v2 ok={}, v3 ok={}",
+                        v2.is_ok(),
+                        v3.is_ok()
+                    ));
+                }
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
     }
 }

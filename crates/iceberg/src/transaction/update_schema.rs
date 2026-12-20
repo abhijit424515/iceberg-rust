@@ -22,8 +22,7 @@ use async_trait::async_trait;
 use typed_builder::TypedBuilder;
 
 use crate::spec::{
-    LIST_FIELD_NAME, ListType, Literal, MAP_KEY_FIELD_NAME, MAP_VALUE_FIELD_NAME, MapType,
-    MappedField, NameMapping, NestedField, NestedFieldRef, SCHEMA_NAME_DELIMITER, Schema,
+    Literal, MappedField, NameMapping, NestedField, NestedFieldRef, SCHEMA_NAME_DELIMITER, Schema,
     StructType, TableProperties, Type,
 };
 use crate::table::Table;
@@ -180,34 +179,7 @@ fn assign_fresh_ids(field: &NestedField, next_id: &mut i32) -> NestedFieldRef {
 
 /// Recursively assign fresh field IDs to all nested fields within a `Type`.
 fn assign_fresh_ids_to_type(field_type: &Type, next_id: &mut i32) -> Type {
-    match field_type {
-        Type::Primitive(_) => field_type.clone(),
-        // Variant carries no nested fields, so there is nothing to reassign
-        // (matches id_reassigner.rs).
-        Type::Variant(v) => Type::Variant(*v),
-        Type::Struct(struct_type) => {
-            let new_fields: Vec<NestedFieldRef> = struct_type
-                .fields()
-                .iter()
-                .map(|f| assign_fresh_ids(f, next_id))
-                .collect();
-            Type::Struct(StructType::new(new_fields))
-        }
-        Type::List(list_type) => {
-            let new_element = assign_fresh_ids(&list_type.element_field, next_id);
-            Type::List(ListType {
-                element_field: new_element,
-            })
-        }
-        Type::Map(map_type) => {
-            let new_key = assign_fresh_ids(&map_type.key_field, next_id);
-            let new_value = assign_fresh_ids(&map_type.value_field, next_id);
-            Type::Map(MapType {
-                key_field: new_key,
-                value_field: new_value,
-            })
-        }
-    }
+    field_type.map_child_fields(|_, child| assign_fresh_ids(child, next_id))
 }
 
 // ---------------------------------------------------------------------------
@@ -257,14 +229,8 @@ fn resolve_parent_target<'a>(
 /// Insert the ID of `field` and of every field nested under it into `ids`.
 fn collect_subtree_ids(field: &NestedField, ids: &mut HashSet<i32>) {
     ids.insert(field.id);
-    match field.field_type.as_ref() {
-        Type::Primitive(_) | Type::Variant(_) => {}
-        Type::Struct(s) => s.fields().iter().for_each(|f| collect_subtree_ids(f, ids)),
-        Type::List(l) => collect_subtree_ids(&l.element_field, ids),
-        Type::Map(m) => {
-            collect_subtree_ids(&m.key_field, ids);
-            collect_subtree_ids(&m.value_field, ids);
-        }
+    for (_, child) in field.field_type.child_fields() {
+        collect_subtree_ids(child, ids);
     }
 }
 
@@ -310,36 +276,19 @@ fn rebuild_field(
                 write_default: field.write_default.clone(),
             })
         }
-        Type::List(l) => {
-            let new_element = rebuild_field(&l.element_field, adds, delete_ids);
-            Arc::new(NestedField {
-                id: field.id,
-                name: field.name.clone(),
-                required: field.required,
-                field_type: Box::new(Type::List(ListType {
-                    element_field: new_element,
-                })),
-                doc: field.doc.clone(),
-                initial_default: field.initial_default.clone(),
-                write_default: field.write_default.clone(),
-            })
-        }
-        Type::Map(m) => {
-            let new_key = rebuild_field(&m.key_field, adds, delete_ids);
-            let new_value = rebuild_field(&m.value_field, adds, delete_ids);
-            Arc::new(NestedField {
-                id: field.id,
-                name: field.name.clone(),
-                required: field.required,
-                field_type: Box::new(Type::Map(MapType {
-                    key_field: new_key,
-                    value_field: new_value,
-                })),
-                doc: field.doc.clone(),
-                initial_default: field.initial_default.clone(),
-                write_default: field.write_default.clone(),
-            })
-        }
+        Type::List(_) | Type::Map(_) => Arc::new(NestedField {
+            id: field.id,
+            name: field.name.clone(),
+            required: field.required,
+            field_type: Box::new(
+                field
+                    .field_type
+                    .map_child_fields(|_, child| rebuild_field(child, adds, delete_ids)),
+            ),
+            doc: field.doc.clone(),
+            initial_default: field.initial_default.clone(),
+            write_default: field.write_default.clone(),
+        }),
     }
 }
 
@@ -402,19 +351,12 @@ fn add_columns_to_mapped_fields<'a>(
 
 /// Create a mapping entry for a field and its nested fields, as Java's `MappingUtil.create`.
 fn create_mapped_field(field: &NestedField, name: &str) -> MappedField {
-    let nested = match field.field_type.as_ref() {
-        Type::Primitive(_) | Type::Variant(_) => vec![],
-        Type::Struct(s) => s
-            .fields()
-            .iter()
-            .map(|f| create_mapped_field(f, &f.name))
-            .collect(),
-        Type::List(l) => vec![create_mapped_field(&l.element_field, LIST_FIELD_NAME)],
-        Type::Map(m) => vec![
-            create_mapped_field(&m.key_field, MAP_KEY_FIELD_NAME),
-            create_mapped_field(&m.value_field, MAP_VALUE_FIELD_NAME),
-        ],
-    };
+    let nested = field
+        .field_type
+        .child_fields()
+        .into_iter()
+        .map(|(slot, child)| create_mapped_field(child, slot.fixed_name().unwrap_or(&child.name)))
+        .collect();
     MappedField::new(Some(field.id), vec![name.to_string()], nested)
 }
 
@@ -611,7 +553,8 @@ mod tests {
 
     use crate::spec::{
         DEFAULT_SCHEMA_ID, ListType, Literal, MapType, MappedField, NameMapping, NestedField,
-        PrimitiveType, StructType, TableMetadata, TableProperties, Type, VariantType,
+        NestedFieldRef, PrimitiveType, Schema, StructType, TableMetadata, TableProperties, Type,
+        VariantType,
     };
     use crate::table::Table;
     use crate::test_utils::commit_with_fresh_state;
@@ -1692,5 +1635,186 @@ mod tests {
             new_schema.field_by_name("person").unwrap().as_ref(),
             &expected_person
         );
+    }
+
+    fn table_with_column(column: NestedFieldRef) -> Table {
+        let table = make_v2_table();
+        let schema = table
+            .metadata()
+            .current_schema()
+            .as_ref()
+            .clone()
+            .into_builder()
+            .with_fields([column])
+            .build()
+            .unwrap();
+        let metadata = table
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .add_current_schema(schema)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        table.into_builder().metadata(metadata).build().unwrap()
+    }
+
+    async fn committed_schema(action: UpdateSchemaAction, table: &Table) -> Result<Schema, String> {
+        let mut commit = commit_with_fresh_state(action, table)
+            .await
+            .map_err(|error| error.to_string())?;
+        commit
+            .take_updates()
+            .into_iter()
+            .find_map(|update| match update {
+                TableUpdate::AddSchema { schema } => Some(schema),
+                _ => None,
+            })
+            .ok_or_else(|| "no AddSchema update".to_string())
+    }
+
+    #[tokio::test]
+    async fn test_delete_column_every_slot() {
+        use crate::spec::FieldSlot;
+        use crate::spec::slot_fixtures::{schema_with_leaf, slot_paths};
+
+        fn delete_allowed(slot: FieldSlot) -> bool {
+            match slot {
+                FieldSlot::StructField => true,
+                FieldSlot::ListElement | FieldSlot::MapKey | FieldSlot::MapValue => false,
+            }
+        }
+
+        fn known_gap(slots: &[FieldSlot]) -> Option<&'static str> {
+            let leaf_slot = *slots.last().unwrap();
+            if !delete_allowed(leaf_slot) {
+                Some("deleting a list element, map key or map value succeeds and changes nothing")
+            } else if slots[1..].contains(&FieldSlot::MapKey) {
+                Some("deleting a struct field inside a map key succeeds and alters the key")
+            } else {
+                None
+            }
+        }
+
+        let mut mismatches = Vec::new();
+        for slots in slot_paths(3) {
+            let fixture = schema_with_leaf(&slots, Type::Primitive(PrimitiveType::Int), false);
+            let table = table_with_column(fixture.column().clone());
+            let leaf = fixture.leaf();
+            let action = Transaction::new(&table)
+                .update_schema()
+                .delete_column(&leaf.name);
+            let outcome = committed_schema(action, &table)
+                .await
+                .map(|schema| schema.field_by_id(leaf.id).is_none());
+            let expected_ok = delete_allowed(leaf.slot) && !slots[1..].contains(&FieldSlot::MapKey);
+            match (known_gap(&slots), outcome) {
+                (None, Ok(true)) if expected_ok => {}
+                (None, Err(_)) if !expected_ok => {}
+                (None, other) => mismatches.push(format!(
+                    "{slots:?} delete {}: expected deleted={expected_ok}, got {other:?}",
+                    leaf.name
+                )),
+                (Some(_), Ok(_)) => {}
+                (Some(gap), Err(_)) => mismatches.push(format!(
+                    "{slots:?}: known gap \"{gap}\" no longer reproduces, remove it from known_gap"
+                )),
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    #[tokio::test]
+    async fn test_add_column_under_every_slot() {
+        use crate::spec::FieldSlot;
+        use crate::spec::slot_fixtures::{schema_with_leaf, slot_paths};
+
+        fn known_gap(slots: &[FieldSlot]) -> Option<&'static str> {
+            slots[1..].contains(&FieldSlot::MapKey).then_some(
+                "adding a column to a struct inside a map key succeeds and alters the key",
+            )
+        }
+
+        let leaf = Type::Struct(StructType::new(vec![
+            NestedField::optional(99, "g", Type::Primitive(PrimitiveType::Int)).into(),
+        ]));
+
+        let mut mismatches = Vec::new();
+        for slots in slot_paths(3) {
+            let fixture = schema_with_leaf(&slots, leaf.clone(), false);
+            let table = table_with_column(fixture.column().clone());
+            let parent = &fixture.leaf().name;
+            let action = Transaction::new(&table).update_schema().add_column(
+                AddColumn::builder()
+                    .parent(parent.clone())
+                    .name("added")
+                    .field_type(Type::Primitive(PrimitiveType::Int))
+                    .build(),
+            );
+            let outcome = committed_schema(action, &table)
+                .await
+                .map(|schema| schema.field_by_name(&format!("{parent}.added")).is_some());
+            let expected_ok = !slots[1..].contains(&FieldSlot::MapKey);
+            match (known_gap(&slots), outcome) {
+                (None, Ok(true)) if expected_ok => {}
+                (None, Err(_)) if !expected_ok => {}
+                (None, other) => mismatches.push(format!(
+                    "{slots:?} add under {parent}: expected added={expected_ok}, got {other:?}"
+                )),
+                (Some(_), Ok(_)) => {}
+                (Some(gap), Err(_)) => mismatches.push(format!(
+                    "{slots:?}: known gap \"{gap}\" no longer reproduces, remove it from known_gap"
+                )),
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    #[tokio::test]
+    async fn test_add_nested_column_assigns_fresh_ids_in_every_slot() {
+        use crate::spec::slot_fixtures::{
+            all_field_ids, fields_along_type, schema_with_leaf, slot_paths,
+        };
+
+        let mut mismatches = Vec::new();
+        for slots in slot_paths(3) {
+            let fixture = schema_with_leaf(&slots, Type::Primitive(PrimitiveType::Int), false);
+            let table = table_with_column(fixture.column().clone());
+            let last_column_id = table.metadata().last_column_id();
+            let action = Transaction::new(&table)
+                .update_schema()
+                .add_column(AddColumn::optional(
+                    "copy",
+                    (*fixture.column().field_type).clone(),
+                ));
+            let schema = match committed_schema(action, &table).await {
+                Ok(schema) => schema,
+                Err(error) => {
+                    mismatches.push(format!("{slots:?}: {error}"));
+                    continue;
+                }
+            };
+            let copy = schema.field_by_name("copy").unwrap();
+            let mut ids = all_field_ids(&copy.field_type);
+            ids.push(copy.id);
+            let unique: std::collections::HashSet<_> = ids.iter().collect();
+            if unique.len() != ids.len() || ids.iter().any(|id| *id <= last_column_id) {
+                mismatches.push(format!(
+                    "{slots:?}: ids {ids:?} are not unique and above {last_column_id}"
+                ));
+            }
+            match fields_along_type(&copy.field_type, &slots[1..], Some("copy")) {
+                Some(path) => {
+                    for field in path {
+                        if schema.field_by_name(&field.name).map(|f| f.id) != Some(field.id) {
+                            mismatches.push(format!("{slots:?}: {} not indexed", field.name));
+                        }
+                    }
+                }
+                None => mismatches.push(format!("{slots:?}: copy lost the slot path")),
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
     }
 }
