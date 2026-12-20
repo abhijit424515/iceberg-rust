@@ -1631,6 +1631,159 @@ table {
     }
 
     #[test]
+    fn test_unknown_type_deserialization_requires_optional_in_every_slot() {
+        use serde_json::{Value, json};
+        use strum::IntoEnumIterator;
+
+        use crate::spec::datatypes::FieldSlot;
+        use crate::spec::schema::_serde::SchemaV2;
+
+        fn is_required_in(slot: FieldSlot, required: bool) -> bool {
+            match slot {
+                FieldSlot::MapKey => true,
+                FieldSlot::StructField | FieldSlot::ListElement | FieldSlot::MapValue => required,
+            }
+        }
+
+        fn next_id(last_id: &mut i32) -> i32 {
+            *last_id += 1;
+            *last_id
+        }
+
+        fn type_with_child(
+            slot: FieldSlot,
+            child: Value,
+            required: bool,
+            last_id: &mut i32,
+        ) -> Value {
+            match slot {
+                FieldSlot::StructField => json!({
+                    "type": "struct",
+                    "fields": [{ "id": next_id(last_id), "name": "f", "required": required, "type": child }]
+                }),
+                FieldSlot::ListElement => json!({
+                    "type": "list", "element-id": next_id(last_id),
+                    "element-required": required, "element": child
+                }),
+                FieldSlot::MapKey => {
+                    let key_id = next_id(last_id);
+                    let value_id = next_id(last_id);
+                    json!({
+                        "type": "map", "key-id": key_id, "key": child,
+                        "value-id": value_id, "value-required": false, "value": "string"
+                    })
+                }
+                FieldSlot::MapValue => {
+                    let key_id = next_id(last_id);
+                    let value_id = next_id(last_id);
+                    json!({
+                        "type": "map", "key-id": key_id, "key": "string",
+                        "value-id": value_id, "value-required": required, "value": child
+                    })
+                }
+            }
+        }
+
+        fn field_at(schema: &Schema, path: &[FieldSlot]) -> Option<NestedFieldRef> {
+            let mut current = Struct(schema.as_struct().clone());
+            let mut found = None;
+            for slot in path {
+                let field = current
+                    .child_fields()
+                    .into_iter()
+                    .find(|(child_slot, _)| child_slot == slot)?
+                    .1
+                    .clone();
+                current = (*field.field_type).clone();
+                found = Some(field);
+            }
+            found
+        }
+
+        let mut paths = vec![vec![FieldSlot::StructField]];
+        let mut frontier = paths.clone();
+        for _ in 0..2 {
+            frontier = frontier
+                .iter()
+                .flat_map(|path| {
+                    FieldSlot::iter().map(move |slot| {
+                        let mut longer = path.clone();
+                        longer.push(slot);
+                        longer
+                    })
+                })
+                .collect();
+            paths.extend(frontier.iter().cloned());
+        }
+
+        let mut mismatches = Vec::new();
+        for path in &paths {
+            let (leaf_slot, outer_slots) = path.split_last().unwrap();
+            for required in [true, false] {
+                for primitive in [PrimitiveType::Unknown, PrimitiveType::String] {
+                    let mut last_id = 0;
+                    let leaf = serde_json::to_value(Primitive(primitive.clone())).unwrap();
+                    let mut schema_json = type_with_child(*leaf_slot, leaf, required, &mut last_id);
+                    for slot in outer_slots.iter().rev() {
+                        schema_json = type_with_child(*slot, schema_json, false, &mut last_id);
+                    }
+                    schema_json["schema-id"] = json!(0);
+
+                    let leaf_required = is_required_in(*leaf_slot, required);
+                    let expected_ok = !(primitive == PrimitiveType::Unknown && leaf_required);
+                    let case = format!("{path:?} required={required} type={primitive}");
+
+                    let public_ok = serde_json::from_value::<Schema>(schema_json.clone()).is_ok();
+                    let parsed = serde_json::from_value::<SchemaV2>(schema_json)
+                        .map_err(|error| error.to_string())
+                        .and_then(|v2| Schema::try_from(v2).map_err(|error| error.to_string()));
+                    if parsed.is_ok() != public_ok {
+                        mismatches.push(format!(
+                            "{case}: Schema and SchemaV2 disagree, Schema parsed={public_ok}"
+                        ));
+                    }
+
+                    match (parsed, expected_ok) {
+                        (Ok(schema), true) => match field_at(&schema, path) {
+                            Some(field)
+                                if *field.field_type == Primitive(primitive.clone())
+                                    && field.required == leaf_required => {}
+                            other => mismatches.push(format!(
+                                "{case}: fixture does not place the field at this path, found {other:?}"
+                            )),
+                        },
+                        (Ok(_), false) => {
+                            mismatches.push(format!("{case}: parsed, expected an error"))
+                        }
+                        (Err(error), true) => {
+                            mismatches.push(format!("{case}: expected to parse, got {error}"))
+                        }
+                        (Err(error), false) => {
+                            let untagged_serde_hides_message = !matches!(
+                                path.as_slice(),
+                                [_] | [
+                                    _,
+                                    FieldSlot::ListElement
+                                        | FieldSlot::MapKey
+                                        | FieldSlot::MapValue
+                                ]
+                            );
+                            let fails_for_unknown = error
+                                .contains("Cannot create required field with unknown type")
+                                || (untagged_serde_hides_message
+                                    && error.contains("did not match any variant of untagged enum"));
+                            if !fails_for_unknown {
+                                mismatches.push(format!("{case}: failed for another reason: {error}"))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    #[test]
     fn test_unknown_type_deserialization_accepts_null_defaults() {
         let schema_json = serde_json::json!({
             "type": "struct",

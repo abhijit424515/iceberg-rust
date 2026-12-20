@@ -208,6 +208,31 @@ impl Type {
             Type::Primitive(PrimitiveType::Float) | Type::Primitive(PrimitiveType::Double)
         )
     }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) fn child_fields(&self) -> Vec<(FieldSlot, &NestedFieldRef)> {
+        match self {
+            Type::Primitive(_) | Type::Variant(_) => vec![],
+            Type::Struct(s) => s
+                .fields()
+                .iter()
+                .map(|field| (FieldSlot::StructField, field))
+                .collect(),
+            Type::List(l) => vec![(FieldSlot::ListElement, &l.element_field)],
+            Type::Map(m) => vec![
+                (FieldSlot::MapKey, &m.key_field),
+                (FieldSlot::MapValue, &m.value_field),
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, strum::EnumIter)]
+pub(crate) enum FieldSlot {
+    StructField,
+    ListElement,
+    MapKey,
+    MapValue,
 }
 
 impl From<PrimitiveType> for Type {
@@ -325,15 +350,11 @@ impl<'de> Deserialize<'de> for Type {
     where D: Deserializer<'de> {
         let type_serde = _serde::SerdeType::deserialize(deserializer)?;
         let r#type = Type::from(type_serde);
-        match &r#type {
-            Type::List(list) => list.element_field.check_unknown_is_optional(),
-            Type::Map(map) => map
-                .key_field
+        for (_, field) in r#type.child_fields() {
+            field
                 .check_unknown_is_optional()
-                .and_then(|_| map.value_field.check_unknown_is_optional()),
-            _ => Ok(()),
+                .map_err(D::Error::custom)?;
         }
-        .map_err(D::Error::custom)?;
         Ok(r#type)
     }
 }
